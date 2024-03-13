@@ -1,448 +1,356 @@
-#!/usr/bin/env python
-# -*- coding: utf-8 -*-
-
+#!/usr/bin/env python3
 """
-isoloader.py - Simple ISO image loader for Linux systray
+isoloader.py - Simple ISO image loader for Linux (GTK4 & Libadwaita)
  - --  ---   ------------------------------------------------------------
-A simple ISO image loader using the power of mount and /dev/loop0.
-Provides a PyGTK 2.0 system tray icon to mount, list, and unmount ISO
-images stored in a local configuration file (~/.isoloader).
+A simple ISO image loader using udisks2, GTK4 and Libadwaita...
+Who wants Daemon Tools when Linux can do it better?
 
 Author:  Jorge Antonio Rey de Piño <operador@gmail.com>
-Date:    12.06.2009 20:16 UTC
-Version: 0.1 - Python 2.6
+Date:    12.03.2024 15:16 UTC
+Version: 0.2 - Python 3
 License: GNU General Public License v3.0
 """
 
-import atexit
+import configparser
 import os
+import re
 import subprocess
-import sys
+from pathlib import Path
 
-import ConfigParser
-import pygtk
+import gi
 
-pygtk.require("2.0")
-import gtk
-
-# Estado global que indica si hay una imagen ISO montada actualmente
-fileMount = False
-PID_FILE = os.path.join(os.path.expanduser("~"), ".isoloader.pid")
-
-
-# - --  ---   ------------------------------------------------------------
-class StatusIcon(gtk.StatusIcon):
-    """
-    Creacion del programa en el area de notificacion y gestion de eventos:
-
-    - on_popup_menu: Muestra el menu contextual de opciones.
-    - on_open: Abre el selector de archivos ISO.
-    - on_list: Abre la ventana con el historial de imagenes guardadas.
-    - on_umount: Desmonta la imagen ISO actualmente activa.
-    - on_about: Muestra el dialogo con los creditos del programa.
-    - on_exit: Finaliza el bucle principal de GTK y cierra la aplicacion.
-    """
-
-    def on_popup_menu(self, status, button, time):
-        """Despliega el menu contextual al hacer clic derecho en el icono."""
-        self.menu.popup(None, None, None, button, time)
-
-    def on_open(self, data):
-        """Lanza la ventana de seleccion de archivo ISO."""
-        FileSelect(self)
-
-    def on_list(self, data):
-        """Lanza la ventana de gestion de imagenes guardadas."""
-        FileMounts(self)
-
-    def on_umount(self, data):
-        """Desmonta la unidad /media/cdrom y restablece el estado."""
-        global fileMount
-        if not fileMount:
-            Message(
-                "ISO Loader | Info",
-                "No hay ninguna imagen ISO montada actualmente.",
-            )
-            return
-
-        ret = subprocess.call(["umount", "/media/cdrom"])
-        if ret == 0:
-            fileMount = False
-            self.set_from_stock(gtk.STOCK_CDROM)
-        else:
-            Message(
-                "Error al desmontar",
-                "No se pudo desmontar /media/cdrom. Comprueba los permisos o si la unidad esta en uso.",
-            )
-
-    def on_about(self, data):
-        """Muestra la ventana modal con la informacion de autoria y licencia."""
-        dialog = gtk.AboutDialog()
-        dialog.set_name("ISO Loader")
-        dialog.set_version("0.1")
-        dialog.set_comments(
-            "A simple ISO image loader using the power of mount and /dev/loop0... "
-            "Who wants Daemon Tools when linux can do it better?"
-        )
-        dialog.set_website("https://worked.es")
-        dialog.set_copyright("Worked 2009 - GNU General Public License v3.0")
-        dialog.run()
-        dialog.destroy()
-
-    def on_exit(self, data):
-        """Cierra la aplicacion de forma limpia."""
-        gtk.main_quit()
-
-    def __init__(self):
-        """Inicializa el icono en el area de notificacion y construye su menu."""
-        gtk.StatusIcon.__init__(self)
-
-        # Definicion XML de la estructura del menu contextual
-        menu = """
-            <ui>
-            <menubar name="Menubar">
-                <menu action="Menu">
-                    <menuitem action="Open"/>
-                    <menuitem action="List"/>
-                    <menuitem action="Umount"/>
-                    <separator/>
-                    <menuitem action="About"/>
-                    <menuitem action="Quit"/>
-                </menu>
-            </menubar>
-            </ui>
-        """
-        actions = [
-            ("Menu", None, "Menu"),
-            ("Open", None, "_Open...", None, "Search and open iso files", self.on_open),
-            ("List", None, "_List...", None, "See all mounted images", self.on_list),
-            (
-                "Umount",
-                None,
-                "_Umount",
-                None,
-                "Unmount the active ISO image",
-                self.on_umount,
-            ),
-            (
-                "About",
-                gtk.STOCK_ABOUT,
-                "_About...",
-                None,
-                "About ISO Loader",
-                self.on_about,
-            ),
-            ("Quit", gtk.STOCK_QUIT, "_Quit...", None, "Exit program", self.on_exit),
-        ]
-
-        # Registramos las acciones y construimos el UIManager
-        app = gtk.ActionGroup("Actions")
-        app.add_actions(actions)
-
-        self.manager = gtk.UIManager()
-        self.manager.insert_action_group(app, 0)
-        self.manager.add_ui_from_string(menu)
-
-        # Configuramos la apariencia en negrita de la accion principal
-        self.menu = self.manager.get_widget("/Menubar/Menu/About").props.parent
-        search = self.manager.get_widget("/Menubar/Menu/Open")
-        search.get_children()[0].set_markup("<b>_Open...</b>")
-        search.get_children()[0].set_use_underline(True)
-        search.get_children()[0].set_use_markup(True)
-
-        # Configuracion visual del icono en el systray
-        self.set_from_stock(gtk.STOCK_CDROM)
-        self.set_tooltip("ISO Loader")
-        self.set_visible(True)
-
-        # Eventos de clic izquierdo (activar) y clic derecho (menu)
-        self.connect("activate", self.on_open)
-        self.connect("popup-menu", self.on_popup_menu)
-
-
-# - --  ---   ------------------------------------------------------------
-class Message(gtk.Dialog):
-    """
-    Dialogo modal de aviso o error cuando ocurre una condicion inesperada
-    o se requiere notificar al usuario antes de detener una accion.
-    """
-
-    def __init__(self, title, message):
-        """Crea, muestra de forma bloqueante y destruye el dialogo de mensaje."""
-        gtk.Dialog.__init__(
-            self,
-            title=title,
-            flags=gtk.DIALOG_MODAL,
-            buttons=(gtk.STOCK_OK, gtk.RESPONSE_OK),
-        )
-        self.set_size_request(400, 180)
-        self.set_resizable(False)
-
-        hbox = gtk.HBox()
-        self.vbox.pack_start(hbox, True, True, 10)
-
-        label = gtk.Label(message)
-        label.set_width_chars(42)
-        label.set_line_wrap(True)
-        hbox.pack_start(label, True, False, 10)
-
-        self.show_all()
-        self.run()
-        self.destroy()
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, Gtk
 
 
 # - --  ---   ------------------------------------------------------------
 class FileVault:
-    """
-    Gestiona la persistencia en disco (~/.isoloader) del historial de
-    imagenes ISO montadas mediante ConfigParser.
-    """
+    """Gestiona el historial de imágenes ISO en ~/.config/isoloader/history.ini."""
 
-    def add(self, data):
-        """Anade una nueva ruta de imagen ISO al registro y guarda en disco."""
-        name = os.path.basename(data)
-        self.file.set("LIST", name, data)
-        self.write()
+    def __init__(self) -> None:
+        """Inicializa el directorio XDG y carga o crea el fichero history.ini."""
+        config_dir = (
+            Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+            / "isoloader"
+        )
+        config_dir.mkdir(parents=True, exist_ok=True)
+        self.path = config_dir / "history.ini"
 
-    def save(self, names, paths):
-        """Sobrescribe la seccion LIST completa con las listas actualizadas."""
-        if self.file.has_section("LIST"):
-            self.file.remove_section("LIST")
-        self.file.add_section("LIST")
+        # RawConfigParser evita fallos si el nombre de la ISO contiene '%'
+        self.config = configparser.RawConfigParser()
+        if self.path.exists():
+            self.config.read(self.path, encoding="utf-8")
 
-        for i in range(len(names)):
-            self.file.set("LIST", names[i], paths[i])
-        self.write()
-
-    def write(self):
-        """Vuelca la configuracion en memoria al fichero fisico."""
-        with open(self.path, "w") as fp:
-            self.file.write(fp)
-
-    def list(self):
-        """Devuelve una lista de tuplas (nombre, ruta) almacenadas en LIST."""
-        if not self.file.has_section("LIST"):
-            return []
-        return self.file.items("LIST")
-
-    def __init__(self):
-        """Inicializa el parser y crea el fichero de configuracion si no existe."""
-        self.file = ConfigParser.RawConfigParser()
-        home_dir = os.path.expanduser("~")
-        self.path = os.path.join(home_dir, ".isoloader")
-
-        if os.path.isfile(self.path):
-            with open(self.path, "r") as fp:
-                self.file.readfp(fp)
-
-        if not self.file.has_section("LIST"):
-            self.file.add_section("LIST")
+        if not self.config.has_section("LIST"):
+            self.config.add_section("LIST")
             self.write()
 
+    def add(self, filepath: str) -> None:
+        """Añade o actualiza una imagen ISO en el historial."""
+        name = Path(filepath).name
+        self.config.set("LIST", name, filepath)
+        self.write()
+
+    def remove(self, name: str) -> None:
+        """Elimina una entrada del historial por su nombre de archivo."""
+        if self.config.has_option("LIST", name):
+            self.config.remove_option("LIST", name)
+            self.write()
+
+    def write(self) -> None:
+        """Guarda los cambios en disco."""
+        with self.path.open("w", encoding="utf-8") as fp:
+            self.config.write(fp)
+
+    def list(self) -> list[tuple[str, str]]:
+        """Devuelve la lista de tuplas (nombre, ruta) almacenadas."""
+        return list(self.config.items("LIST"))
+
 
 # - --  ---   ------------------------------------------------------------
-class FileSelect:
-    """
-    Selector grafico de archivos para elegir y montar una imagen ISO.
-    """
+class IsoLoaderWindow(Adw.ApplicationWindow):
+    """Ventana principal moderna construida con Libadwaita."""
 
-    def on_select(self, data):
-        """Valida la extension del archivo elegido y ejecuta el montaje."""
-        global fileMount
-        filepath = self.fileChooser.get_filename()
-        _, ext = os.path.splitext(filepath)
+    def __init__(self, **kwargs) -> None:
+        """Construye la interfaz de usuario, cabecera y grupos de preferencias."""
+        super().__init__(**kwargs)
+        self.set_title("ISO Loader")
+        self.set_default_size(520, 440)
 
-        if fileMount:
-            Message(
-                "ISO already loaded",
-                "Ya existe una imagen ISO montada en este momento, por favor "
-                "desmonte la imagen anterior antes de montar una nueva imagen.",
-            )
-        elif ext.lower() == ".iso":
-            ret = subprocess.call(
-                [
-                    "mount",
-                    "-t",
-                    "iso9660",
-                    "-o",
-                    "ro,loop=/dev/loop0",
-                    filepath,
-                    "/media/cdrom",
-                ]
-            )
-            if ret == 0:
-                # Grabamos la nueva imagen en el historial y actualizamos estado
-                FileVault().add(filepath)
-                self.icon.set_from_stock(gtk.STOCK_EXECUTE)
-                fileMount = True
-            else:
-                Message(
-                    "Error de montaje",
-                    "No se pudo montar la imagen ISO. Verifica que /media/cdrom "
-                    "exista y que tengas permisos suficientes (ej. via sudo o fstab).",
-                )
-        else:
-            Message(
-                "Archivo incompatible",
-                "El archivo que intenta montar no es una imagen ISO compatible con este programa.\n\n"
-                "Si cree que puede tratarse de un error, por favor comuniqueselo por correo "
-                "electronico al desarrollador de este software.",
-            )
+        self.vault = FileVault()
+        self.loop_device: str | None = None
+        self.current_iso: str | None = None
 
-        self.fileChooser.destroy()
+        # Layout raíz con ToastOverlay para notificaciones no intrusivas
+        self.toast_overlay = Adw.ToastOverlay()
+        self.set_content(self.toast_overlay)
 
-    def __init__(self, status_icon):
-        """Construye y muestra la ventana de seleccion de ficheros."""
-        self.icon = status_icon
+        toolbar_view = Adw.ToolbarView()
+        self.toast_overlay.set_child(toolbar_view)
 
-        self.fileChooser = gtk.FileSelection("Select ISO image to mount")
-        self.fileChooser.ok_button.connect("clicked", self.on_select)
-        self.fileChooser.cancel_button.connect(
-            "clicked", lambda w: self.fileChooser.destroy()
+        # Barra superior (HeaderBar)
+        header = Adw.HeaderBar()
+        toolbar_view.add_top_bar(header)
+
+        btn_open = Gtk.Button(label="Abrir ISO")
+        btn_open.add_css_class("suggested-action")
+        btn_open.connect("clicked", self.on_open_clicked)
+        header.pack_start(btn_open)
+
+        btn_about = Gtk.Button(icon_name="help-about-symbolic")
+        btn_about.set_tooltip_text("Acerca de ISO Loader")
+        btn_about.connect("clicked", self.on_about_clicked)
+        header.pack_end(btn_about)
+
+        # Contenedor principal centrado con Adw.PreferencesPage
+        page = Adw.PreferencesPage()
+        toolbar_view.set_content(page)
+
+        # Grupo 1: Estado de la ISO montada actualmente
+        self.status_group = Adw.PreferencesGroup(
+            title="Unidad virtual",
+            description="Monta imágenes ISO en modo lectura sin privilegios de root",
         )
-        self.fileChooser.set_filename("*.iso")
-        self.fileChooser.show()
+        page.add(self.status_group)
 
-
-# - --  ---   ------------------------------------------------------------
-class FileMounts:
-    """
-    Ventana de listado de imagenes ISO guardadas con opciones para remontar o eliminar:
-
-    - on_remove: Elimina la fila seleccionada del TreeView.
-    - on_mount: Remonta la imagen seleccionada en /media/cdrom.
-    - on_close: Guarda los cambios de la lista en ~/.isoloader al cerrar.
-    """
-
-    def on_remove(self, data):
-        """Elimina de la vista la imagen seleccionada."""
-        _, self.iterador = self.treeview.get_selection().get_selected()
-        if self.iterador:
-            self.liststore.remove(self.iterador)
-            self.iterador = None
-
-    def on_mount(self, data):
-        """Monta la imagen seleccionada en el listado si no hay otra activa."""
-        global fileMount
-        seleccion, self.iterador = self.treeview.get_selection().get_selected()
-
-        if not self.iterador:
-            return
-
-        if fileMount:
-            Message(
-                "ISO already loaded",
-                "Ya existe una imagen ISO montada. Desmontala primero.",
-            )
-            return
-
-        path = seleccion.get_value(self.iterador, 1)
-        ret = subprocess.call(
-            ["mount", "-t", "iso9660", "-o", "ro,loop=/dev/loop0", path, "/media/cdrom"]
+        self.status_row = Adw.ActionRow(
+            title="Ninguna imagen montada",
+            subtitle="Pulsa «Abrir ISO» o selecciona una del historial",
+        )
+        self.status_row.add_prefix(
+            Gtk.Image.new_from_icon_name("media-optical-symbolic")
         )
 
-        if ret == 0:
-            fileMount = True
-            self.icon.set_from_stock(gtk.STOCK_EXECUTE)
-            self.window.destroy()
-        else:
-            Message("Error de montaje", "No se pudo remontar la imagen seleccionada.")
+        self.btn_umount = Gtk.Button(label="Desmontar")
+        self.btn_umount.add_css_class("destructive-action")
+        self.btn_umount.set_valign(Gtk.Align.CENTER)
+        self.btn_umount.set_sensitive(False)
+        self.btn_umount.connect("clicked", self.on_umount_clicked)
+        self.status_row.add_suffix(self.btn_umount)
 
-    def on_close(self, data):
-        """Persiste en disco la lista actual antes de destruir la ventana."""
-        names = [r[0] for r in self.liststore]
-        paths = [r[1] for r in self.liststore]
-        FileVault().save(names, paths)
+        self.status_group.add(self.status_row)
 
-    def __init__(self, status_icon):
-        """Inicializa la interfaz del listado y carga los datos desde FileVault."""
-        self.icon = status_icon
-        self.iterador = None
+        # Grupo 2: Historial de ISOs recientes
+        self.history_group = Adw.PreferencesGroup(
+            title="Historial de imágenes",
+            description="Haz clic en el icono de reproducir para volver a montar",
+        )
+        page.add(self.history_group)
+        self.history_rows: list[Gtk.Widget] = []
+        self.refresh_history()
 
-        self.window = gtk.Window(gtk.WINDOW_TOPLEVEL)
-        self.window.set_size_request(600, 200)
-        self.window.set_title("ISO Loader | Mounted images")
-        self.window.connect("destroy", self.on_close)
+    def show_toast(self, message: str) -> None:
+        """Muestra una notificación emergente temporal (toast)."""
+        self.toast_overlay.add_toast(Adw.Toast.new(message))
 
-        # Contenedores principales y botonera inferior
-        self.scrolledwindow = gtk.ScrolledWindow()
-        self.scrolledwindow.set_policy(gtk.POLICY_AUTOMATIC, gtk.POLICY_ALWAYS)
-        self.vbox = gtk.VBox()
-        self.hbox = gtk.HButtonBox()
-        self.hbox.set_layout(gtk.BUTTONBOX_END)
-        self.hbox.set_spacing(10)
-        self.hbox.set_border_width(10)
-        self.vbox.pack_start(self.scrolledwindow, True)
-        self.vbox.pack_start(self.hbox, False)
+    def show_error(self, title: str, detail: str) -> None:
+        """Muestra un diálogo modal de error con Adw.AlertDialog."""
+        dialog = Adw.AlertDialog.new(title, detail)
+        dialog.add_response("ok", "Aceptar")
+        dialog.set_default_response("ok")
+        dialog.present(self)
 
-        self.button_remove = gtk.Button("Remove", gtk.STOCK_REMOVE)
-        self.button_mount = gtk.Button("Re-mount", gtk.STOCK_OPEN)
-        self.button_remove.connect("clicked", self.on_remove)
-        self.button_mount.connect("clicked", self.on_mount)
-        self.hbox.pack_start(self.button_remove)
-        self.hbox.pack_start(self.button_mount)
+    def refresh_history(self) -> None:
+        """Reconstruye las filas visuales del historial desde FileVault."""
+        for row in self.history_rows:
+            self.history_group.remove(row)
+        self.history_rows.clear()
 
-        # Modelo de datos y columnas del TreeView
-        self.liststore = gtk.ListStore(str, str, "gboolean")
-        self.treeview = gtk.TreeView(self.liststore)
-        self.name = gtk.TreeViewColumn("Image")
-        self.path = gtk.TreeViewColumn("Path")
+        items = self.vault.list()
+        if not items:
+            empty_row = Adw.ActionRow(
+                title="El historial está vacío",
+                subtitle="Las imágenes que montes aparecerán aquí automáticamente",
+            )
+            self.history_group.add(empty_row)
+            self.history_rows.append(empty_row)
+            return
 
-        # Carga de imagenes almacenadas previamente
-        items = FileVault().list()
-        for item_name, item_path in items:
-            self.liststore.append([item_name, item_path, True])
+        for name, filepath in items:
+            row = Adw.ActionRow(title=name, subtitle=filepath)
+            row.add_prefix(
+                Gtk.Image.new_from_icon_name("application-x-cd-image-symbolic")
+            )
 
-        # Renderizadores y vinculacion de columnas
-        self.treeview.append_column(self.name)
-        self.treeview.append_column(self.path)
-        self.cell0 = gtk.CellRendererText()
-        self.cell1 = gtk.CellRendererText()
-        self.name.pack_start(self.cell0, True)
-        self.path.pack_start(self.cell1, True)
-        self.name.set_attributes(self.cell0, text=0)
-        self.path.set_attributes(self.cell1, text=1)
-        self.name.set_sort_column_id(0)
+            btn_mount = Gtk.Button(icon_name="media-playback-start-symbolic")
+            btn_mount.set_tooltip_text("Montar esta ISO")
+            btn_mount.set_valign(Gtk.Align.CENTER)
+            btn_mount.add_css_class("flat")
+            btn_mount.connect("clicked", lambda _b, p=filepath: self.mount_iso(p))
 
-        self.scrolledwindow.add(self.treeview)
-        self.window.add(self.vbox)
-        self.window.show_all()
+            btn_del = Gtk.Button(icon_name="user-trash-symbolic")
+            btn_del.set_tooltip_text("Eliminar del historial")
+            btn_del.set_valign(Gtk.Align.CENTER)
+            btn_del.add_css_class("flat")
+            btn_del.connect("clicked", lambda _b, n=name: self.delete_from_history(n))
 
+            row.add_suffix(btn_mount)
+            row.add_suffix(btn_del)
+            self.history_group.add(row)
+            self.history_rows.append(row)
 
-# - --  ---   ------------------------------------------------------------
-def cleanup_pid():
-    """Elimina el archivo PID al finalizar la ejecucion del programa."""
-    if os.path.isfile(PID_FILE):
+    def delete_from_history(self, name: str) -> None:
+        """Elimina una entrada del historial y refresca la vista."""
+        self.vault.remove(name)
+        self.refresh_history()
+        self.show_toast(f"Eliminado del historial: {name}")
+
+    def on_open_clicked(self, _button: Gtk.Button) -> None:
+        """Abre el selector nativo Gtk.FileDialog filtrado para imágenes ISO/IMG."""
+        if self.loop_device:
+            self.show_error(
+                "Ya hay una imagen montada",
+                f"Desmonta primero «{Path(self.current_iso).name}» antes de cargar otra imagen.",
+            )
+            return
+
+        dialog = Gtk.FileDialog(title="Seleccionar imagen ISO")
+        iso_filter = Gtk.FileFilter()
+        iso_filter.set_name("Imágenes de disco (*.iso, *.img)")
+        iso_filter.add_pattern("*.iso")
+        iso_filter.add_pattern("*.ISO")
+        iso_filter.add_pattern("*.img")
+
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(iso_filter)
+        dialog.set_filters(filters)
+
+        dialog.open(self, None, self.on_file_dialog_response)
+
+    def on_file_dialog_response(
+        self, dialog: Gtk.FileDialog, result: Gio.AsyncResult
+    ) -> None:
+        """Callback asíncrono tras seleccionar un archivo en Gtk.FileDialog."""
         try:
-            os.remove(PID_FILE)
-        except OSError:
-            pass
+            gfile = dialog.open_finish(result)
+            if gfile and gfile.get_path():
+                self.mount_iso(gfile.get_path())
+        except Exception:
+            pass  # El usuario canceló el diálogo
+
+    def mount_iso(self, filepath: str) -> None:
+        """Asocia la ISO a un dispositivo loop y la monta mediante udisksctl."""
+        if self.loop_device:
+            self.show_error(
+                "Unidad ocupada", "Desmonta la imagen actual antes de montar una nueva."
+            )
+            return
+
+        path = Path(filepath)
+        if not path.is_file():
+            self.show_error("Archivo no encontrado", f"No existe la ruta:\n{filepath}")
+            return
+
+        if path.suffix.lower() not in {".iso", ".img"}:
+            self.show_error(
+                "Archivo incompatible",
+                "El archivo seleccionado no es una imagen ISO/IMG compatible.",
+            )
+            return
+
+        # 1. Crear dispositivo loop sin root mediante udisks2
+        res_loop = subprocess.run(
+            ["udisksctl", "loop-setup", "-r", "-f", str(path)],
+            capture_output=True,
+            text=True,
+        )
+        if res_loop.returncode != 0:
+            self.show_error("Error al crear dispositivo loop", res_loop.stderr.strip())
+            return
+
+        # Salida típica: "Mapped file ... as /dev/loop0."
+        match = re.search(r"(/dev/loop\d+)", res_loop.stdout)
+        if not match:
+            self.show_error(
+                "Error inesperado",
+                f"No se detectó el dispositivo loop:\n{res_loop.stdout}",
+            )
+            return
+
+        loop_dev = match.group(1)
+
+        # 2. Montar el sistema de archivos en /media/$USER/...
+        res_mount = subprocess.run(
+            ["udisksctl", "mount", "-b", loop_dev], capture_output=True, text=True
+        )
+        if res_mount.returncode != 0:
+            subprocess.run(
+                ["udisksctl", "loop-delete", "-b", loop_dev], capture_output=True
+            )
+            self.show_error("Error al montar la ISO", res_mount.stderr.strip())
+            return
+
+        self.loop_device = loop_dev
+        self.current_iso = str(path)
+
+        self.status_row.set_title(path.name)
+        self.status_row.set_subtitle(f"Montada en {loop_dev}")
+        self.btn_umount.set_sensitive(True)
+
+        self.vault.add(str(path))
+        self.refresh_history()
+        self.show_toast(f"ISO montada: {path.name}")
+
+    def on_umount_clicked(self, _button: Gtk.Button) -> None:
+        """Desmonta la imagen activa y libera el dispositivo loop."""
+        if not self.loop_device:
+            return
+
+        res_umount = subprocess.run(
+            ["udisksctl", "unmount", "-b", self.loop_device],
+            capture_output=True,
+            text=True,
+        )
+        if res_umount.returncode != 0:
+            self.show_error("No se pudo desmontar", res_umount.stderr.strip())
+            return
+
+        subprocess.run(
+            ["udisksctl", "loop-delete", "-b", self.loop_device], capture_output=True
+        )
+        self.loop_device = None
+        self.current_iso = None
+        self.status_row.set_title("Ninguna imagen montada")
+        self.status_row.set_subtitle("Pulsa «Abrir ISO» o selecciona una del historial")
+        self.btn_umount.set_sensitive(False)
+        self.show_toast("Imagen desmontada correctamente")
+
+    def on_about_clicked(self, _button: Gtk.Button) -> None:
+        """Muestra el diálogo Acerca de con Adw.AboutDialog."""
+        about = Adw.AboutDialog(
+            application_name="ISO Loader",
+            application_icon="media-optical",
+            developer_name="Worked",
+            version="0.2",
+            website="https://worked.es",
+            comments=(
+                "A simple ISO image loader using udisks2, GTK4 and Libadwaita... "
+                "Who wants Daemon Tools when Linux can do it better?"
+            ),
+            copyright="© 2009–2026 Worked",
+            license_type=Gtk.License.GPL_3_0,
+        )
+        about.present(self)
+
+
+# - --  ---   ------------------------------------------------------------
+class IsoLoaderApp(Adw.Application):
+    """Clase principal de aplicación Libadwaita."""
+
+    def __init__(self) -> None:
+        """Inicializa la aplicación con su identificador D-Bus."""
+        super().__init__(application_id="es.worked.IsoLoader")
+
+    def do_activate(self) -> None:
+        """Crea o enfoca la ventana principal al activar la aplicación."""
+        win = self.props.active_window
+        if not win:
+            win = IsoLoaderWindow(application=self)
+        win.present()
 
 
 # - --  ---   ------------------------------------------------------------
 if __name__ == "__main__":
-    # Verificamos que no se ejecute con privilegios de superusuario
-    if os.geteuid() == 0:
-        Message(
-            "ISO Loader | root privileges",
-            "Lo siento, pero el programa no puede ser lanzado con privilegios de root.\n\n"
-            "Por favor elimina tus privilegios de root para poder lanzar el programa.",
-        )
-        sys.exit(1)
-
-    # Evitamos instancias duplicadas mediante archivo PID en el HOME del usuario
-    if os.path.isfile(PID_FILE):
-        Message(
-            "ISO Loader | already running",
-            "Lo siento, pero el programa ya esta en ejecucion. Comprueba tu area de "
-            "notificaciones o realiza una limpieza de procesos.\n\n"
-            "En caso de que creas que es un error, elimina el archivo %s" % PID_FILE,
-        )
-        sys.exit(1)
-
-    with open(PID_FILE, "w") as pid_fp:
-        pid_fp.write(str(os.getpid()))
-
-    atexit.register(cleanup_pid)
-    StatusIcon()
-    gtk.main()
+    app = IsoLoaderApp()
+    app.run(None)
